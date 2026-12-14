@@ -14,7 +14,7 @@ internal enum IncludeGroup
     Generated = 6,
 }
 
-/// <summary>Комментарии-разделители и порядок групп.</summary>
+/// <summary>Комментарии-разделители, порядок групп и поиск уже существующих разделителей.</summary>
 internal static class GroupInfo
 {
     public static string Comment(IncludeGroup g) => g switch
@@ -33,6 +33,14 @@ internal static class GroupInfo
         IncludeGroup.Own, IncludeGroup.Project, IncludeGroup.Common,
         IncludeGroup.ThirdParty, IncludeGroup.System, IncludeGroup.Generated,
     };
+
+    /// <summary>
+    /// Ищет уже существующие комментарии-разделители (оставленные прошлым прогоном или руками),
+    /// чтобы удалить их и не дублировать при повторной фиксации.
+    /// </summary>
+    public static Regex ExistingCommentRegex { get; } = new(
+        @"^/\*\*\s*(Свой header|Headers проекта|Общие модули|Vendored third-party|Системные и установленные библиотеки|Generated Headers)\s*\*\*/$",
+        RegexOptions.Compiled);
 }
 
 /// <summary>Распознанная строка #include.</summary>
@@ -41,35 +49,155 @@ internal sealed record ParsedInclude(int LineIndex, bool IsAngle, string RawPath
 /// <summary>Include после разрешения пути и классификации.</summary>
 internal sealed record IncludeEntry(IncludeGroup Group, string Path, bool IsAngle, string TrailingComment);
 
-/// <summary>Индекс заголовков репозитория: имя файла -> список относительных путей от корня.</summary>
+/// <summary>
+/// Минимальный парсер qmake .pro/.pri: извлекает INCLUDEPATH, HEADERS, SOURCES.
+/// Понимает: рекурсию include(...), $$PWD, переносы строк "\", комментарии (#).
+/// Игнорирует: скоупы (unix {}), функции ($$files()), условия — они не влияют на списки файлов.
+/// </summary>
+internal sealed class ProFileParser
+{
+    private static readonly Regex IncludeRe = new(@"^include\(\s*(?<p>[^)]+?)\s*\)", RegexOptions.Compiled);
+    private static readonly Regex AssignRe = new(@"^(?<var>HEADERS|SOURCES|INCLUDEPATH)\s*\+=?\s*(?<rest>.*)$", RegexOptions.Compiled);
+
+    private readonly string _repoRoot;
+    private readonly HashSet<string> _visited = new(StringComparer.Ordinal);
+
+    /// <summary>Каталоги INCLUDEPATH относительно корня репозитория, в порядке qmake.</summary>
+    public List<string> IncludePaths { get; } = new();
+
+    /// <summary>Файлы проекта (HEADERS + SOURCES) относительно корня репозитория.</summary>
+    public List<string> Files { get; } = new();
+
+    public ProFileParser(string repoRoot) => _repoRoot = Path.GetFullPath(repoRoot);
+
+    public void Parse(string proOrPriAbsPath)
+    {
+        var full = Path.GetFullPath(proOrPriAbsPath);
+        if (!File.Exists(full) || !_visited.Add(full)) return;
+        var dir = Path.GetDirectoryName(full)!;
+
+        string? currentVar = null;
+        foreach (var rawLine in File.ReadLines(full))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0 || line.StartsWith('#')) continue;
+
+            var inc = IncludeRe.Match(line);
+            if (inc.Success)
+            {
+                var p = Expand(inc.Groups["p"].Value.Trim().Trim('"'), dir);
+                if (p is not null) Parse(p);
+                continue;
+            }
+
+            string var;
+            string rest;
+            var assign = AssignRe.Match(line);
+            if (assign.Success)
+            {
+                var = assign.Groups["var"].Value;
+                rest = assign.Groups["rest"].Value;
+            }
+            else if (currentVar is not null && line.IndexOf('=') < 0)
+            {
+                var = currentVar;   // строка-продолжение блока HEADERS/SOURCES/INCLUDEPATH
+                rest = line;
+            }
+            else
+            {
+                currentVar = null;  // посторонняя строка (скоуп, флаг) — блок завершён
+                continue;
+            }
+
+            var continues = rest.EndsWith('\\');
+            if (continues) rest = rest[..^1];
+            AddTokens(var, rest, dir);
+            currentVar = continues ? var : null;
+        }
+    }
+
+    private void AddTokens(string var, string chunk, string baseDir)
+    {
+        foreach (var token in chunk.Split(' ', '\t'))
+        {
+            var t = token.Trim().Trim('"');
+            if (t.Length == 0) continue;
+            var expanded = Expand(t, baseDir);
+            var rel = expanded is null ? null : ToRepoRel(expanded);
+            if (rel is null) continue;
+            // Защита от мусора: файл/каталог должен реально существовать.
+            var abs = Path.Combine(_repoRoot, rel);
+            if (var == "INCLUDEPATH" ? !Directory.Exists(abs) : !File.Exists(abs)) continue;
+            if (var == "INCLUDEPATH") IncludePaths.Add(rel);
+            else Files.Add(rel);
+        }
+    }
+
+    /// <summary>Раскрывает $$PWD и превращает токен в абсолютный нормализованный путь.</summary>
+    private static string? Expand(string token, string baseDir)
+    {
+        if (token.Contains("$$PWD"))
+            token = token.Replace("$$PWD", baseDir);
+        else if (token.Contains("$$"))
+            return null;    // неизвестная qmake-переменная — пропускаем
+        return Path.GetFullPath(Path.Combine(baseDir, token));
+    }
+
+    private string? ToRepoRel(string abs)
+    {
+        if (!abs.StartsWith(_repoRoot, StringComparison.Ordinal)) return null;   // /usr/local и т.п.
+        var rel = Path.GetRelativePath(_repoRoot, abs).Replace('\\', '/');
+        return rel == "." ? null : rel;
+    }
+}
+
+/// <summary>Индекс заголовков репозитория: словари имён + INCLUDEPATH из .pro для разрешения include'ов.</summary>
 internal sealed class HeaderIndex
 {
-    private static readonly string[] ScanRoots = { "Universe", "Common", "CommonGroup", "Libraries", "Base" };
+    private static readonly string[] ScanRoots = { "Common", "CommonGroup", "Libraries", "Base", "Universe" };
     private static readonly string[] KnownRoots = { "Universe/", "Common/", "CommonGroup/", "Libraries/", "Base/" };
+
     private readonly Dictionary<string, List<string>> _byFileName = new(StringComparer.OrdinalIgnoreCase);
 
     public string RepoRoot { get; }
+    public IReadOnlyList<string> IncludePaths { get; }
     public int Count => _byFileName.Values.Sum(v => v.Count);
 
-    public HeaderIndex(string repoRoot)
+    public HeaderIndex(string repoRoot, string? proPath)
     {
-        RepoRoot = repoRoot;
+        RepoRoot = Path.GetFullPath(repoRoot);
+
+        // 1. Авторитетный источник: .pro (порядок INCLUDEPATH + HEADERS/SOURCES, включая generated и tests.pri)
+        var parser = new ProFileParser(RepoRoot);
+        if (proPath is not null) parser.Parse(proPath);
+        parser.Parse(Path.Combine(RepoRoot, "Universe", "Universe.pro")); // дедупликация через _visited
+
+        foreach (var f in parser.Files) Add(f);
+
+        // 2. Страховка и покрытие Common/CommonGroup/Libraries/Base: обход файловой системы
         foreach (var root in ScanRoots)
         {
-            var dir = Path.Combine(repoRoot, root);
+            var dir = Path.Combine(RepoRoot, root);
             if (!Directory.Exists(dir)) continue;
             foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
             {
                 var ext = Path.GetExtension(file);
                 if (ext is not (".h" or ".hpp" or ".hxx")) continue;
-                var rel = Path.GetRelativePath(repoRoot, file).Replace('\\', '/');
+                var rel = Path.GetRelativePath(RepoRoot, file).Replace('\\', '/');
                 if (IsExcluded(rel)) continue;
-                var name = Path.GetFileName(rel);
-                if (!_byFileName.TryGetValue(name, out var list))
-                    _byFileName[name] = list = new List<string>();
-                list.Add(rel);
+                Add(rel);
             }
         }
+
+        IncludePaths = parser.IncludePaths.Distinct(StringComparer.Ordinal).ToList();
+    }
+
+    private void Add(string repoRel)
+    {
+        var name = Path.GetFileName(repoRel);
+        if (!_byFileName.TryGetValue(name, out var list))
+            _byFileName[name] = list = new List<string>();
+        if (!list.Contains(repoRel)) list.Add(repoRel);
     }
 
     private static bool IsExcluded(string relPath)
@@ -80,14 +208,18 @@ internal sealed class HeaderIndex
         return name.StartsWith("moc_") || name.StartsWith("ui_") || name.StartsWith("qrc_");
     }
 
-    /// <summary>Разрешает путь include в путь от корня репозитория. how — способ разрешения для предупреждений.</summary>
-    public bool TryResolve(string rawPath, string includingFileAbs, out string repoRel, out string how)
+    /// <summary>
+    /// Разрешает путь include в путь от корня репозитория, повторяя логику компилятора:
+    /// 1) путь уже от корня; 2) каталог включающего файла (так живут "../" и однопапочные);
+    /// 3) INCLUDEPATH из .pro в порядке qmake; 4) словарь имён с суффикс-матчингом хвоста.
+    /// </summary>
+    public bool TryResolve(string rawPath, string includingDirAbs, out string repoRel, out string how)
     {
         repoRel = string.Empty;
         how = string.Empty;
         var raw = rawPath.Replace('\\', '/');
 
-        // 1. Путь уже от корня репозитория.
+        // 1. Путь уже от корня репозитория
         foreach (var root in KnownRoots)
         {
             if (!raw.StartsWith(root, StringComparison.Ordinal)) continue;
@@ -96,44 +228,47 @@ internal sealed class HeaderIndex
             return true;
         }
 
-        // Каталог включающего файла и все его предки до корня (аналог INCLUDEPATH qmake).
-        var dirs = new List<string>();
-        for (var d = Path.GetDirectoryName(includingFileAbs); d is not null; d = Path.GetDirectoryName(d))
+        // 2. Кавычковый include: сначала каталог самого включающего файла (сюда попадают все "../")
+        var local = Path.GetFullPath(Path.Combine(includingDirAbs, raw));
+        if (File.Exists(local) && local.StartsWith(RepoRoot, StringComparison.Ordinal))
         {
-            dirs.Add(d);
-            if (Path.GetFullPath(d).Equals(Path.GetFullPath(RepoRoot), StringComparison.Ordinal)) break;
-        }
-
-        // 2. Относительный путь (../, ./) или путь от одного из каталогов-предков.
-        foreach (var d in dirs)
-        {
-            var candidate = Path.GetFullPath(Path.Combine(d, raw));
-            if (!File.Exists(candidate)) continue;
-            repoRel = Path.GetRelativePath(RepoRoot, candidate).Replace('\\', '/');
-            how = raw.Contains("../") ? "relative" : "includepath";
+            repoRel = Path.GetRelativePath(RepoRoot, local).Replace('\\', '/');
+            how = "local";
             return true;
         }
 
-        // 3. Поиск по имени файла: точное совпадение суффикса пути.
-        var name = Path.GetFileName(raw);
+        // 3. INCLUDEPATH из .pro в порядке qmake — ровно как ищет компилятор
+        foreach (var p in IncludePaths)
+        {
+            var candidate = Path.GetFullPath(Path.Combine(RepoRoot, p, raw));
+            if (!File.Exists(candidate)) continue;
+            repoRel = Path.GetRelativePath(RepoRoot, candidate).Replace('\\', '/');
+            how = "includepath";
+            return true;
+        }
+
+        // 4. Фолбэк: имя файла + суффикс "хвоста" пути (после отброшенных ../ и ./)
+        var tail = raw;
+        while (tail.StartsWith("../")) tail = tail[3..];
+        while (tail.StartsWith("./")) tail = tail[2..];
+        var name = Path.GetFileName(tail);
         if (_byFileName.TryGetValue(name, out var candidates))
         {
             var suffix = candidates
-                .Where(c => c.Equals(raw, StringComparison.Ordinal) || c.EndsWith("/" + raw, StringComparison.Ordinal))
+                .Where(c => c.Equals(tail, StringComparison.Ordinal) || c.EndsWith("/" + tail, StringComparison.Ordinal))
                 .ToList();
-            if (suffix.Count == 1) { repoRel = suffix[0]; how = "suffix"; return true; }
+            if (suffix.Count == 1)
+            {
+                repoRel = suffix[0];
+                how = "suffix";
+                return true;
+            }
             if (suffix.Count > 1)
             {
                 var inUniverse = suffix.Where(c => c.StartsWith("Universe/", StringComparison.Ordinal)).ToList();
                 repoRel = inUniverse.Count == 1 ? inUniverse[0] : suffix[0];
                 how = "suffix-ambiguous";
                 return true;
-            }
-            if (!raw.Contains('/') && candidates.Count == 1) { repoRel = candidates[0]; how = "filename"; return true; }
-            if (!raw.Contains('/') && candidates.Count > 1)
-            {
-                var inUniverse = candidates.Where(c => c.StartsWith("Universe/", StringComparison.Ordinal)).ToList();
-                if (inUniverse.Count == 1) { repoRel = inUniverse[0]; how = "filename-ambiguous"; return true; }
             }
         }
 
@@ -162,7 +297,7 @@ internal static class Classifier
     }
 }
 
-/// <summary>Обработка одного файла: пересборка верхнего блока include.</summary>
+/// <summary>Обработка одного файла: пересборка верхнего блока include без дублирования разделителей.</summary>
 internal sealed class FileFixer
 {
     private static readonly Regex IncludeRegex = new(
@@ -180,29 +315,38 @@ internal sealed class FileFixer
 
         var bytes = File.ReadAllBytes(absPath);
         var hasBom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
-        var text = (hasBom ? Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3) : Encoding.UTF8.GetString(bytes));
+        var text = hasBom ? Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3) : Encoding.UTF8.GetString(bytes);
         var newline = text.Contains("\r\n") ? "\r\n" : "\n";
         var lines = text.Replace("\r\n", "\n").Split('\n');
 
         // --- Сканируем верхний блок: пустые строки, комментарии, препроцессор; останавливаемся на первом коде.
+        // Попутно запоминаем СТАРЫЕ комментарии-разделители групп, чтобы удалить их и не дублировать.
         var collected = new List<ParsedInclude>();
+        var oldGroupComments = new List<int>();
         var inBlockComment = false;
-        var stop = lines.Length;
         for (var i = 0; i < lines.Length; i++)
         {
             var t = lines[i].Trim();
-            if (inBlockComment) { if (t.Contains("*/")) inBlockComment = false; continue; }
+            if (inBlockComment)
+            {
+                if (t.Contains("*/")) inBlockComment = false;
+                continue;
+            }
             if (t.Length == 0) continue;
-            if (t.StartsWith("/*")) { if (!t.Contains("*/")) inBlockComment = true; continue; }
+            if (t.StartsWith("/*"))
+            {
+                if (GroupInfo.ExistingCommentRegex.IsMatch(t)) oldGroupComments.Add(i);
+                if (!t.Contains("*/")) inBlockComment = true;
+                continue;
+            }
             if (t.StartsWith("//")) continue;
             if (t.StartsWith("#"))
             {
                 var m = IncludeRegex.Match(lines[i]);
-                if (m.Success) collected.Add(Parse(m, i));
-                continue; // прочий препроцессор (#pragma once, include guard)
+                if (m.Success) collected.Add(ParseInclude(m, i));
+                continue;   // прочий препроцессор (#pragma once, include guard)
             }
-            stop = i;
-            break;
+            break;          // первая строка кода — конец блока include
         }
 
         if (collected.Count == 0)
@@ -211,8 +355,11 @@ internal sealed class FileFixer
             return false;
         }
 
-        var first = collected[0].LineIndex;
-        var last = collected[^1].LineIndex;
+        // --- Диапазон замены: include'ы ПЛЮ старые комментарии-разделители
+        // (иначе комментарий первой группы остался бы выше нового блока и задублировался).
+        var blockIndices = collected.Select(c => c.LineIndex).Concat(oldGroupComments).ToList();
+        var first = blockIndices.Min();
+        var last = blockIndices.Max();
 
         // --- Защита: внутри заменяемого блока не должно быть препроцессора кроме include (#ifdef и т.п.).
         for (var i = first; i <= last; i++)
@@ -232,6 +379,7 @@ internal sealed class FileFixer
         var entries = new List<IncludeEntry>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var warnings = new List<string>();
+        var unresolved = new List<string>();
 
         foreach (var inc in collected)
         {
@@ -241,51 +389,41 @@ internal sealed class FileFixer
                 return false;
             }
 
-            string path;
-            bool keepRaw = false;
             if (inc.IsAngle)
             {
-                path = inc.RawPath;
-            }
-            else if (_index.TryResolve(inc.RawPath, includingDir, out var repoRel, out var how))
-            {
-                path = repoRel;
-                if (how is "rooted-missing") warnings.Add($"путь с префиксом, но файл не найден: {inc.RawPath}");
-                if (how is "suffix-ambiguous" or "filename-ambiguous") warnings.Add($"неоднозначное имя '{inc.RawPath}' -> {repoRel} (проверьте вручную)");
-                var group = Classifier.Classify(repoRel, false, targetBase, targetIsCpp);
-                AddEntry(group, path, false);
+                AddEntry(IncludeGroup.System, inc.RawPath, true, inc);
                 continue;
+            }
+
+            if (_index.TryResolve(inc.RawPath, includingDir, out var repoRel, out var how))
+            {
+                if (how == "rooted-missing") warnings.Add($"путь с префиксом, но файл не найден: {inc.RawPath}");
+                if (how is "suffix-ambiguous" or "filename-ambiguous")
+                    warnings.Add($"неоднозначное имя '{inc.RawPath}' -> {repoRel} (проверьте вручную)");
+                AddEntry(Classifier.Classify(repoRel, false, targetBase, targetIsCpp), repoRel, false, inc);
             }
             else
             {
-                // Не разрешилось: сохраняем исходный путь, чтобы не сломать сборку.
-                path = inc.RawPath;
-                keepRaw = true;
-                warnings.Add($"НЕ РАЗРЕШЁН путь '{inc.RawPath}' — оставлен как есть в группе проекта");
-            }
-
-            if (!keepRaw) continue;
-            AddEntry(IncludeGroup.Project, path, false);
-            continue;
-
-            void AddEntry(IncludeGroup group, string p, bool isAngle)
-            {
-                var key = (isAngle ? "<" : "\"") + p;
-                if (!seen.Add(key))
-                {
-                    warnings.Add($"дубликат include: {p} — второй удалён");
-                    return;
-                }
-                entries.Add(new IncludeEntry(group, p, isAngle, inc.TrailingComment));
+                unresolved.Add(inc.RawPath);
             }
         }
 
-        // Системные (<...>) добавляем отдельным проходом, т.к. в цикле выше они не попадали в AddEntry.
-        foreach (var inc in collected.Where(c => c.IsAngle))
+        void AddEntry(IncludeGroup group, string path, bool isAngle, ParsedInclude inc)
         {
-            var key = "<" + inc.RawPath;
-            if (!seen.Add(key)) { warnings.Add($"дубликат include: <{inc.RawPath}> — второй удалён"); continue; }
-            entries.Add(new IncludeEntry(IncludeGroup.System, inc.RawPath, true, inc.TrailingComment));
+            var key = (isAngle ? "<" : "\"") + path;
+            if (!seen.Add(key))
+            {
+                warnings.Add($"дубликат include: {path} — второй удалён");
+                return;
+            }
+            entries.Add(new IncludeEntry(group, path, isAngle, inc.TrailingComment));
+        }
+
+        // --- Предохранитель: неразрешённый include = файл не трогаем вообще.
+        if (unresolved.Count > 0)
+        {
+            report = sb.AppendLine($"ФАЙЛ ПРОПУЩЕН: не удалось разрешить пути: {string.Join(", ", unresolved)}").ToString();
+            return false;
         }
 
         // --- Норма группы 6: generated только вместе с обёрткой ParsingTools.h.
@@ -313,7 +451,14 @@ internal sealed class FileFixer
             }
         }
 
-        // --- Замена блока [first..last] на новый.
+        // --- Двойная страховка: в новом блоке не должно остаться относительных путей.
+        if (block.Any(l => l.StartsWith("#include") && Regex.IsMatch(l, "\"\\.{1,2}/")))
+        {
+            report = sb.AppendLine("ФАЙЛ ПРОПУЩЕН: в новом блоке остались относительные пути.").ToString();
+            return false;
+        }
+
+        // --- Замена диапазона [first..last] на новый блок.
         var result = new List<string>(lines.Length + block.Count + 2);
         for (var i = 0; i < first; i++) result.Add(lines[i]);
         if (first > 0 && !string.IsNullOrWhiteSpace(lines[first - 1])) result.Add("");
@@ -323,10 +468,12 @@ internal sealed class FileFixer
 
         // --- Отчёт.
         sb.AppendLine($"Режим: {(apply ? "ПРИМЕНЕНИЕ" : "ПРОСМОТР (без записи, добавьте -apply)")}");
+        if (oldGroupComments.Count > 0)
+            sb.AppendLine($"Удалено старых комментариев-разделителей: {oldGroupComments.Count}");
         foreach (var g in GroupInfo.Order)
         {
             var n = entries.Count(e => e.Group == g);
-            if (n > 0) sb.AppendLine($"  {GroupInfo.Comment(g),-45} {n}");
+            if (n > 0) sb.AppendLine($"  {GroupInfo.Comment(g),-48} {n}");
         }
         foreach (var w in warnings) sb.AppendLine($"  ВНИМАНИЕ: {w}");
         sb.AppendLine("--- новый блок ---");
@@ -343,7 +490,7 @@ internal sealed class FileFixer
         return true;
     }
 
-    private static ParsedInclude Parse(Match m, int lineIndex)
+    private static ParsedInclude ParseInclude(Match m, int lineIndex)
     {
         var rest = m.Groups["rest"].Value.TrimEnd();
         var comment = rest.StartsWith("//") || rest.StartsWith("/*") ? rest.Trim() : string.Empty;
@@ -393,9 +540,16 @@ internal static class Program
             return 2;
         }
 
-        var index = new HeaderIndex(repoRoot);
+        var proAbs = Path.GetFullPath(prj);
+        if (!proAbs.EndsWith(".pro", StringComparison.OrdinalIgnoreCase))
+        {
+            var universePro = Path.Combine(repoRoot, "Universe", "Universe.pro");
+            if (File.Exists(universePro)) proAbs = universePro;
+        }
+
+        var index = new HeaderIndex(repoRoot, proAbs);
         Console.WriteLine($"Корень репозитория: {repoRoot}");
-        Console.WriteLine($"Проиндексировано заголовков: {index.Count}");
+        Console.WriteLine($"INCLUDEPATH из .pro: {index.IncludePaths.Count} каталогов; файлов в словаре: {index.Count}");
 
         var fixer = new FileFixer(index);
         var failed = 0;
@@ -408,7 +562,13 @@ internal static class Program
                 failed++;
                 continue;
             }
-            Console.WriteLine(fixer.Process(abs, apply, out var report) ? report : $"ОШИБКА: {report}");
+            if (fixer.Process(abs, apply, out var report))
+                Console.WriteLine(report);
+            else
+            {
+                Console.Error.WriteLine(report);
+                failed++;
+            }
         }
 
         return failed == 0 ? 0 : 1;
