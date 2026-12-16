@@ -30,8 +30,12 @@ internal static class GroupInfo
 
     public static IncludeGroup[] Order { get; } =
     {
-        IncludeGroup.Own, IncludeGroup.Project, IncludeGroup.Common,
-        IncludeGroup.ThirdParty, IncludeGroup.System, IncludeGroup.Generated,
+        IncludeGroup.Own,
+        IncludeGroup.Project,
+        IncludeGroup.Common,
+        IncludeGroup.ThirdParty,
+        IncludeGroup.Generated,
+        IncludeGroup.System,
     };
 
     /// <summary>
