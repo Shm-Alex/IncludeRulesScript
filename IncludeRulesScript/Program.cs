@@ -28,6 +28,10 @@ internal static class GroupInfo
         _ => throw new ArgumentOutOfRangeException(nameof(g)),
     };
 
+    // Системные — ПОСЛЕДНИМИ: это превращает компиляцию в естественный тест
+    // самодостаточности проектных заголовков. Generated — перед системными,
+    // сразу после ParsingTools.h (группа 4), который служит мостом системных
+    // зависимостей для ANTLR-заголовков.
     public static IncludeGroup[] Order { get; } =
     {
         IncludeGroup.Own,
@@ -47,11 +51,23 @@ internal static class GroupInfo
         RegexOptions.Compiled);
 }
 
-/// <summary>Распознанная строка #include.</summary>
-internal sealed record ParsedInclude(int LineIndex, bool IsAngle, string RawPath, string TrailingComment);
+/// <summary>Распознанная строка #include вместе с прикреплёнными комментариями.</summary>
+internal sealed record ParsedInclude(
+    int LineIndex,
+    bool IsAngle,
+    string RawPath,
+    string TrailingComment,
+    IReadOnlyList<string> LeadingComments,
+    IReadOnlyList<string> AfterComments);
 
 /// <summary>Include после разрешения пути и классификации.</summary>
-internal sealed record IncludeEntry(IncludeGroup Group, string Path, bool IsAngle, string TrailingComment);
+internal sealed record IncludeEntry(
+    IncludeGroup Group,
+    string Path,
+    bool IsAngle,
+    string TrailingComment,
+    IReadOnlyList<string> LeadingComments,
+    IReadOnlyList<string> AfterComments);
 
 /// <summary>
 /// Минимальный парсер qmake .pro/.pri: извлекает INCLUDEPATH, HEADERS, SOURCES.
@@ -327,30 +343,68 @@ internal sealed class FileFixer
         // Попутно запоминаем СТАРЫЕ комментарии-разделители групп, чтобы удалить их и не дублировать.
         var collected = new List<ParsedInclude>();
         var oldGroupComments = new List<int>();
+        var commentLines = new List<int>();      // индексы сохраняемых комментариев — для диапазона замены
+        var pending = new List<string>();
         var inBlockComment = false;
         for (var i = 0; i < lines.Length; i++)
         {
             var t = lines[i].Trim();
             if (inBlockComment)
             {
+                pending.Add(lines[i]); commentLines.Add(i);
                 if (t.Contains("*/")) inBlockComment = false;
                 continue;
             }
             if (t.Length == 0) continue;
             if (t.StartsWith("/*"))
             {
-                if (GroupInfo.ExistingCommentRegex.IsMatch(t)) oldGroupComments.Add(i);
+                if (GroupInfo.ExistingCommentRegex.IsMatch(t)) oldGroupComments.Add(i);   // разделитель — регенерируется
+                else { pending.Add(lines[i]); commentLines.Add(i); }
                 if (!t.Contains("*/")) inBlockComment = true;
                 continue;
             }
-            if (t.StartsWith("//")) continue;
+            if (t.StartsWith("//"))
+            {
+                pending.Add(lines[i]); commentLines.Add(i);
+                continue;
+            }
             if (t.StartsWith("#"))
             {
                 var m = IncludeRegex.Match(lines[i]);
-                if (m.Success) collected.Add(ParseInclude(m, i));
+                if (m.Success)
+                {
+                    var inc = ParseInclude(m, i);
+                    if (collected.Count == 0)
+                    {
+                        // Комментарии до первого include — Leading первого include
+                        inc = inc with { LeadingComments = pending.ToList() };
+                    }
+                    else
+                    {
+                        // Комментарии между предыдущим и этим include — After предыдущего
+                        var prev = collected[collected.Count - 1];
+                        collected[collected.Count - 1] = prev with
+                        {
+                            AfterComments = prev.AfterComments.Concat(pending).ToList()
+                        };
+                    }
+                    pending.Clear();
+                    collected.Add(inc);
+                }
                 continue;   // прочий препроцессор (#pragma once, include guard)
             }
             break;          // первая строка кода — конец блока include
+        }
+        // Хвостовые комментарии после последнего include — к нему же
+        if (pending.Count > 0 && collected.Count > 0)
+        {
+            var tailIdx = collected.Count - 1;
+            var tailInc = collected[tailIdx];
+            collected[tailIdx] = tailInc with
+            {
+                AfterComments = tailInc.AfterComments.Concat(pending).ToList()
+            };
+            pending.Clear();
         }
 
         if (collected.Count == 0)
@@ -359,9 +413,11 @@ internal sealed class FileFixer
             return false;
         }
 
-        // --- Диапазон замены: include'ы ПЛЮ старые комментарии-разделители
-        // (иначе комментарий первой группы остался бы выше нового блока и задублировался).
-        var blockIndices = collected.Select(c => c.LineIndex).Concat(oldGroupComments).ToList();
+        // --- Диапазон замены: include'ы + старые комментарии-разделители + сохраняемые комментарии
+        var blockIndices = collected.Select(c => c.LineIndex)
+            .Concat(oldGroupComments)
+            .Concat(commentLines)
+            .ToList();
         var first = blockIndices.Min();
         var last = blockIndices.Max();
 
@@ -417,10 +473,11 @@ internal sealed class FileFixer
             var key = (isAngle ? "<" : "\"") + path;
             if (!seen.Add(key))
             {
-                warnings.Add($"дубликат include: {path} — второй удалён");
+                warnings.Add($"дубликат include: {path} — второй удалён вместе с его комментариями");
                 return;
             }
-            entries.Add(new IncludeEntry(group, path, isAngle, inc.TrailingComment));
+            entries.Add(new IncludeEntry(group, path, isAngle, inc.TrailingComment,
+                inc.LeadingComments, inc.AfterComments));
         }
 
         // --- Предохранитель: неразрешённый include = файл не трогаем вообще.
@@ -430,14 +487,15 @@ internal sealed class FileFixer
             return false;
         }
 
-        // --- Норма группы 6: generated только вместе с обёрткой ParsingTools.h.
+        // --- Норма группы 5 (Generated): generated только вместе с обёрткой ParsingTools.h в группе 4.
         if (entries.Any(e => e.Group == IncludeGroup.Generated) &&
             !entries.Any(e => e.Path.EndsWith("ParsingTools/ParsingTools.h", StringComparison.Ordinal)))
         {
-            warnings.Add("есть generated-заголовки, но нет #include \"Libraries/ThirdParty/ParsingTools/ParsingTools.h\" (норма группы 6)");
+            warnings.Add("есть generated-заголовки, но нет #include \"Libraries/ThirdParty/ParsingTools/ParsingTools.h\" (норма моста ParsingTools → generated)");
         }
 
         // --- Сборка нового блока: группы по порядку, внутри — сортировка по алфавиту, пустые группы пропускаются.
+        // Комментарии едут вместе со своим include.
         var block = new List<string>();
         foreach (var g in GroupInfo.Order)
         {
@@ -449,9 +507,11 @@ internal sealed class FileFixer
             block.Add(GroupInfo.Comment(g));
             foreach (var e in list)
             {
+                foreach (var c in e.LeadingComments) block.Add(c);
                 var line = e.IsAngle ? $"#include <{e.Path}>" : $"#include \"{e.Path}\"";
                 if (!string.IsNullOrEmpty(e.TrailingComment)) line += " " + e.TrailingComment;
                 block.Add(line);
+                foreach (var c in e.AfterComments) block.Add(c);
             }
         }
 
@@ -496,9 +556,12 @@ internal sealed class FileFixer
 
     private static ParsedInclude ParseInclude(Match m, int lineIndex)
     {
-        var rest = m.Groups["rest"].Value.TrimEnd();
-        var comment = rest.StartsWith("//") || rest.StartsWith("/*") ? rest.Trim() : string.Empty;
-        return new ParsedInclude(lineIndex, m.Groups["open"].Value == "<", m.Groups["path"].Value, comment);
+        // Trim(), а не TrimEnd(): trailing-комментарий начинается с пробела (" //std::set"),
+        // и без Trim() StartsWith("//") не срабатывал — комментарий терялся.
+        var rest = m.Groups["rest"].Value.Trim();
+        var comment = rest.StartsWith("//") || rest.StartsWith("/*") ? rest : string.Empty;
+        return new ParsedInclude(lineIndex, m.Groups["open"].Value == "<", m.Groups["path"].Value,
+            comment, Array.Empty<string>(), Array.Empty<string>());
     }
 }
 
