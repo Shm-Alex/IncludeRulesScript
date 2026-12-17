@@ -147,10 +147,7 @@ cat > /tmp/apply-include-rules.sh <<'SH'
 #!/bin/bash
 set -e
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m'
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
 
 SCRIPT_DIR="/tmp/IncludeRulesScript"
 REPO_URL="https://github.com/Shm-Alex/IncludeRulesScript.git"
@@ -158,209 +155,134 @@ REPO_URL="https://github.com/Shm-Alex/IncludeRulesScript.git"
 CHANGED_LIST="/tmp/include_changed.txt"
 SKIPPED_LIST="/tmp/include_skipped.txt"
 LOG_FILE="/tmp/include_apply.log"
-
-> "$CHANGED_LIST"
-> "$SKIPPED_LIST"
-> "$LOG_FILE"
+> "$CHANGED_LIST"; > "$SKIPPED_LIST"; > "$LOG_FILE"
 
 echo "=== Автоматический рефакторинг include-директив ==="
-echo ""
 
-# Поиск корня проекта (первый .pro файл в подпапке)
-find_project_root() {
-    local dir="$1"
-    while [[ "$dir" != "/" ]]; do
-        local pro_file=$(find "$dir" -maxdepth 2 -name "*.pro" -type f 2>/dev/null | head -1)
-        if [[ -n "$pro_file" ]]; then
-            echo "$dir"
-            return 0
-        fi
-        dir="$(dirname "$dir")"
-    done
-    return 1
+# 1. Поиск .pro в текущей папке или ближайшей родительской (корень подпроекта)
+find_pro() {
+  local dir="$1"
+  while [[ "$dir" != "/" ]]; do
+    local pro=$(find "$dir" -maxdepth 1 -name "*.pro" -type f 2>/dev/null | head -1)
+    if [[ -n "$pro" ]]; then echo "$pro"; return 0; fi
+    dir="$(dirname "$dir")"
+  done
+  return 1
 }
 
-CURRENT_DIR="$(pwd)"
-PROJECT_ROOT=$(find_project_root "$CURRENT_DIR")
-
-if [[ -z "$PROJECT_ROOT" ]]; then
-    echo -e "${RED}ОШИБКА: Не найден .pro в текущей директории или выше${NC}"
-    echo "Запустите скрипт из папки проекта"
-    exit 1
+PRO_FILE=$(find_pro "$(pwd)")
+if [[ -z "$PRO_FILE" ]]; then
+  echo -e "${RED}ОШИБКА: не найден .pro в текущей папке или выше${NC}"
+  exit 1
 fi
 
-echo -e "${GREEN}Корень проекта: $PROJECT_ROOT${NC}"
-cd "$PROJECT_ROOT"
+SUBPROJECT_DIR="$(dirname "$PRO_FILE")"
+SUBPROJECT_NAME="$(basename "$SUBPROJECT_DIR")"
 
-# Проверка чистоты git
-echo ""
-echo "Проверка чистоты git..."
-if [[ -n "$(git status --porcelain)" ]]; then
-    echo -e "${RED}ОШИБКА: Рабочее дерево не чистое${NC}"
-    git status --short | head -10
-    exit 1
+# 2. Поиск корня репозитория — родитель подпроекта, где живут Universe/Report/Libraries/Common/...
+find_repo_root() {
+  local dir="$1"
+  while [[ "$dir" != "/" ]]; do
+    if [[ -d "$dir/Universe" || -d "$dir/Libraries" || -d "$dir/Common" ]]; then
+      echo "$dir"; return 0
+    fi
+    dir="$(dirname "$dir")"
+  done
+  return 1
+}
+
+REPO_ROOT=$(find_repo_root "$SUBPROJECT_DIR")
+if [[ -z "$REPO_ROOT" ]]; then
+  echo -e "${RED}ОШИБКА: не найден корень репозитория${NC}"
+  exit 1
+fi
+
+echo -e "${GREEN}Подпроект: $SUBPROJECT_NAME ($SUBPROJECT_DIR)${NC}"
+echo -e "${GREEN}PRO файл:  $PRO_FILE${NC}"
+echo -e "${GREEN}Корень репозитория: $REPO_ROOT${NC}"
+
+cd "$SUBPROJECT_DIR"
+
+# 3. Проверка чистоты git (в контексте всего репо)
+cd "$REPO_ROOT"
+if [[ -n "$(git status --porcelain 2>/dev/null)" ]]; then
+  echo -e "${RED}ОШИБКА: рабочее дерево не чистое${NC}"
+  git status --short | head -10
+  exit 1
 fi
 echo -e "${GREEN}Рабочее дерево чистое${NC}"
 
-# Клонирование/обновление IncludeRulesScript
-echo ""
-echo "Подготовка IncludeRulesScript..."
+# 4. Подготовка IncludeRulesScript
 if [[ ! -d "$SCRIPT_DIR" ]]; then
-    echo "Клонирование $REPO_URL..."
-    git clone "$REPO_URL" "$SCRIPT_DIR"
+  echo "Клонирование $REPO_URL..."
+  git clone "$REPO_URL" "$SCRIPT_DIR"
 else
-    echo "Обновление $SCRIPT_DIR..."
-    cd "$SCRIPT_DIR"
-    git pull origin "$(git rev-parse --abbrev-ref HEAD)"
-    cd "$PROJECT_ROOT"
+  echo "Обновление $SCRIPT_DIR..."
+  (cd "$SCRIPT_DIR" && git pull origin "$(git rev-parse --abbrev-ref HEAD)")
 fi
 
-# Проверка .NET SDK 8
-echo ""
-echo "Проверка .NET SDK..."
-
+# 5. .NET SDK 8
 check_dotnet() {
-    if ! command -v dotnet &> /dev/null; then
-        return 1
-    fi
-    local version=$(dotnet --list-sdks | grep -oE '^8\.[0-9]+' | head -1)
-    if [[ -z "$version" ]]; then
-        return 1
-    fi
-    echo -e "${GREEN}Найден .NET SDK $version${NC}"
-    return 0
+  command -v dotnet &>/dev/null || return 1
+  [[ -n "$(dotnet --list-sdks 2>/dev/null | grep -oE '^8\.[0-9]+' | head -1)" ]]
 }
-
 if ! check_dotnet; then
-    echo -e "${YELLOW}.NET SDK 8 не найден, устанавливаю...${NC}"
-    
-    if [[ -f /etc/os-release ]]; then
-        . /etc/os-release
-        if [[ "$ID" == "ubuntu" ]] || [[ "$ID" == "debian" ]]; then
-            echo "Установка через пакетный менеджер..."
-            wget https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/packages-microsoft-prod.deb -O /tmp/packages-microsoft-prod.deb
-            sudo dpkg -i /tmp/packages-microsoft-prod.deb
-            sudo apt-get update
-            sudo apt-get install -y dotnet-sdk-8.0
-        else
-            echo "Установка через скрипт Microsoft..."
-            curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0
-        fi
-    else
-        curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0
-    fi
-    
-    export PATH="$HOME/.dotnet:$PATH"
-    
-    if ! check_dotnet; then
-        echo -e "${RED}ОШИБКА: Не удалось установить .NET SDK 8${NC}"
-        exit 1
-    fi
+  echo -e "${YELLOW}.NET SDK 8 не найден, устанавливаю...${NC}"
+  curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0
+  export PATH="$HOME/.dotnet:$PATH"
+  check_dotnet || { echo -e "${RED}ОШИБКА: установка .NET не удалась${NC}"; exit 1; }
 fi
-
 export PATH="$HOME/.dotnet:$PATH"
 
-# Сборка IncludeRulesScript
-echo ""
+# 6. Сборка фиксера
 echo "Сборка IncludeRulesScript..."
-cd "$SCRIPT_DIR"
-dotnet build -c Release IncludeRulesScript/IncludeRulesScript.csproj
-echo -e "${GREEN}Сборка успешна${NC}"
-cd "$PROJECT_ROOT"
-
-# Поиск файлов проекта
-echo ""
-echo "Поиск файлов проекта..."
-find "$PROJECT_ROOT/Universe" -type f \( \
-    -name '*.h' -o -name '*.hpp' -o -name '*.hxx' \
-    -o -name '*.cpp' -o -name '*.cxx' -o -name '*.cc' \
-    \) \
-    ! -path '*/generated/*' \
-    ! -path '*/build/*' \
-    ! -path '*/cmake-build*' \
-    ! -name 'moc_*' \
-    ! -name 'ui_*' \
-    ! -name 'qrc_*' \
-    | sort > /tmp/project_files.txt
-
-TOTAL_FILES=$(wc -l < /tmp/project_files.txt)
-echo -e "${GREEN}Найдено файлов: $TOTAL_FILES${NC}"
-
-# Применение IncludeRulesScript
-echo ""
-echo "Применение рефакторинга..."
-
-PROCESSED=0
-CHANGED=0
-SKIPPED=0
+(cd "$SCRIPT_DIR" && dotnet build -c Release IncludeRulesScript/IncludeRulesScript.csproj >/dev/null)
 
 DLL_PATH="$SCRIPT_DIR/IncludeRulesScript/bin/Release/net8.0/IncludeRulesScript.dll"
-PRO_FILE=$(find "$PROJECT_ROOT" -maxdepth 2 -name "*.pro" -type f | head -1)
 
+# 7. Поиск файлов в подпроекте (а не во всём репозитории)
+find "$SUBPROJECT_DIR" -type f \( \
+    -name '*.h' -o -name '*.hpp' -o -name '*.hxx' \
+    -o -name '*.cpp' -o -name '*.cxx' -o -name '*.cc' \) \
+    ! -path '*/generated/*' ! -path '*/build/*' ! -path '*/cmake-build*' \
+    ! -name 'moc_*' ! -name 'ui_*' ! -name 'qrc_*' \
+    | sort > /tmp/project_files.txt
+
+TOTAL=$(wc -l < /tmp/project_files.txt)
+echo -e "${GREEN}Найдено файлов в $SUBPROJECT_NAME: $TOTAL${NC}"
+if [[ "$TOTAL" -eq 0 ]]; then
+  echo "Нечего обрабатывать"; exit 0
+fi
+
+# 8. Прогон
+PROCESSED=0; CHANGED=0; SKIPPED=0
 while IFS= read -r file; do
-    PROCESSED=$((PROCESSED + 1))
-    
-    if [[ $((PROCESSED % 50)) -eq 0 ]]; then
-        echo "Обработано: $PROCESSED / $TOTAL_FILES (изменено: $CHANGED, пропущено: $SKIPPED)"
-    fi
-    
-    rel_path="${file#$PROJECT_ROOT/}"
-    
-    output=$(dotnet "$DLL_PATH" -prj "$PRO_FILE" -fix "$file" -apply 2>&1) || true
-    exit_code=$?
-    
-    echo "=== $rel_path ===" >> "$LOG_FILE"
-    echo "$output" >> "$LOG_FILE"
-    echo "" >> "$LOG_FILE"
-    
-    if [[ $exit_code -ne 0 ]]; then
-        reason="неизвестная ошибка"
-        if echo "$output" | grep -q "ФАЙЛ ПРОПУЩЕН: не удалось разрешить пути"; then
-            reason="неразрешённые пути"
-        elif echo "$output" | grep -q "препроцессор внутри блока include"; then
-            reason="препроцессор внутри блока include"
-        elif echo "$output" | grep -q "многострочный include"; then
-            reason="многострочный include"
-        fi
-        echo "$rel_path :: $reason" >> "$SKIPPED_LIST"
-        SKIPPED=$((SKIPPED + 1))
-    else
-        if ! git diff --quiet -- "$file" 2>/dev/null; then
-            echo "$rel_path" >> "$CHANGED_LIST"
-            CHANGED=$((CHANGED + 1))
-        fi
-    fi
+  PROCESSED=$((PROCESSED+1))
+  [[ $((PROCESSED % 50)) -eq 0 ]] && echo "  $PROCESSED/$TOTAL (изм $CHANGED, проп $SKIPPED)"
+
+  rel_path="${file#$REPO_ROOT/}"
+  output=$(dotnet "$DLL_PATH" -prj "$PRO_FILE" -fix "$file" -apply 2>&1) || true
+  echo "=== $rel_path ===" >> "$LOG_FILE"
+  echo "$output" >> "$LOG_FILE"; echo >> "$LOG_FILE"
+
+  if echo "$output" | grep -q "ФАЙЛ ПРОПУЩЕН"; then
+    reason=$(echo "$output" | grep -m1 'ПРОПУЩЕН\|препроцессор\|многострочный\|относительные\|разрешить' || echo "иная")
+    printf '%s :: %s\n' "$rel_path" "$reason" >> "$SKIPPED_LIST"
+    SKIPPED=$((SKIPPED+1))
+  elif ! git -C "$REPO_ROOT" --no-pager diff --quiet -- "$rel_path" 2>/dev/null; then
+    echo "$rel_path" >> "$CHANGED_LIST"
+    CHANGED=$((CHANGED+1))
+  fi
 done < /tmp/project_files.txt
 
-echo ""
-echo "Обработка завершена"
-echo ""
-echo "=== ОТЧЁТ ==="
-echo ""
-echo -e "Всего обработано: ${GREEN}$TOTAL_FILES${NC}"
+echo
+echo "=== ОТЧЁТ ($SUBPROJECT_NAME) ==="
+echo -e "Всего:    ${GREEN}$TOTAL${NC}"
 echo -e "Изменено: ${GREEN}$CHANGED${NC}"
 echo -e "Пропущено: ${YELLOW}$SKIPPED${NC}"
-echo ""
-
-if [[ -s "$CHANGED_LIST" ]]; then
-    echo -e "${GREEN}Изменённые файлы ($CHANGED):${NC}"
-    echo "Список: $CHANGED_LIST"
-    head -20 "$CHANGED_LIST"
-    [[ $CHANGED -gt 20 ]] && echo "... и ещё $((CHANGED - 20)) файлов"
-fi
-
-if [[ -s "$SKIPPED_LIST" ]]; then
-    echo -e "${YELLOW}Пропущенные файлы ($SKIPPED):${NC}"
-    echo "Список: $SKIPPED_LIST"
-    cat "$SKIPPED_LIST"
-fi
-
-echo ""
+[[ -s "$CHANGED_LIST" ]] && { echo "Изменённые:"; head -20 "$CHANGED_LIST"; }
+[[ -s "$SKIPPED_LIST" ]] && { echo "Пропущенные:"; cat "$SKIPPED_LIST"; }
 echo -e "${GREEN}Полный лог: $LOG_FILE${NC}"
-echo ""
-echo "Следующие шаги:"
-echo "1. git diff"
-echo "2. git add -A && git commit -m 'refactor(Universe): нормализация include-директив'"
 SH
 
 bash /tmp/apply-include-rules.sh
